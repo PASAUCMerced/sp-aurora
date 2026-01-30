@@ -3,9 +3,10 @@
 # Adapted for Intel GPU support
 
 import torch
-from typing import Any, Tuple
+from typing import Any, Tuple, Optional
 from torch import Tensor
 import torch.distributed as dist
+import time
 
 try:
     import intel_extension_for_pytorch as ipex
@@ -13,39 +14,117 @@ try:
 except ImportError:
     IPEX_AVAILABLE = False
 
+# Import profiling support
+try:
+    from sp_aurora.profiling import get_global_profiler
+    from sp_aurora.profiling.all_to_all_profiler import PROFILING_DISABLED
+    PROFILING_AVAILABLE = not PROFILING_DISABLED
+except ImportError:
+    PROFILING_AVAILABLE = False
+    PROFILING_DISABLED = True
+    def get_global_profiler():
+        return None
+
 
 def all_to_all_4D(
     input: torch.Tensor, scatter_idx: int = 2, gather_idx: int = 1, group=None, use_sync: bool = False
 ) -> torch.Tensor:
     """
     All-to-all communication for 4D tensors with Intel GPU support.
-    
+
     Args:
         input: Input tensor with shape (bs, seq_len, num_heads, head_dim)
         scatter_idx: Dimension to scatter (split) across processes
         gather_idx: Dimension to gather (concatenate) across processes
         group: Process group for communication
         use_sync: Whether to synchronize after all-to-all
-        
+
     Returns:
         Redistributed tensor
     """
+    import os
+
+    # Check if hierarchical mode should be used
+    use_hierarchical = os.environ.get('XDIT_USE_HIERARCHICAL_ALLTOALL', 'false').lower() in ['true', '1', 'yes']
+
+    if use_hierarchical and dist.is_initialized():
+        rank = dist.get_rank()
+        world_size = dist.get_world_size(group) if group else dist.get_world_size()
+
+        # Check if topology is suitable for hierarchical (world_size divisible by tiles_per_gpu)
+        tiles_per_gpu = 2
+        if world_size % tiles_per_gpu == 0 and scatter_idx == 2 and gather_idx == 1:
+            # Forward path - use hierarchical
+            if rank == 0:
+                print(f"\n[SP_AURORA] Dispatching to HIERARCHICAL all-to-all", flush=True)
+
+            try:
+                from .hierarchical_alltoall import hierarchical_ulysses_alltoall_4D
+                from sp_aurora.globals import (
+                    get_tile_groups,
+                    get_cross_gpu_groups,
+                    setup_hierarchical_process_groups,
+                    is_hierarchical_initialized
+                )
+
+                # Setup hierarchical process groups if not already done
+                if not is_hierarchical_initialized():
+                    if rank == 0:
+                        print(f"[SP_AURORA] Setting up hierarchical process groups (tiles_per_gpu={tiles_per_gpu})", flush=True)
+                    setup_hierarchical_process_groups(
+                        tiles_per_gpu=tiles_per_gpu,
+                        process_group=group,
+                        backend='ccl'
+                    )
+                    if rank == 0:
+                        print(f"[SP_AURORA] Process groups setup SUCCESS", flush=True)
+
+                tile_groups = get_tile_groups()
+                cross_gpu_groups = get_cross_gpu_groups()
+
+                return hierarchical_ulysses_alltoall_4D(
+                    input, scatter_idx=scatter_idx, gather_idx=gather_idx,
+                    group=group, use_sync=use_sync, tiles_per_gpu=tiles_per_gpu,
+                    tile_groups=tile_groups, cross_gpu_groups=cross_gpu_groups
+                )
+            except Exception as e:
+                if rank == 0:
+                    print(f"[SP_AURORA] Hierarchical dispatch FAILED: {e}, using flat", flush=True)
+                # Fall through to flat implementation
+
+    # FLAT MODE (default or fallback)
+    if dist.is_initialized():
+        rank = dist.get_rank()
+        if rank == 0:
+            print(f"\n[SP_AURORA FLAT] all_to_all_4D using flat mode", flush=True)
+            print(f"[SP_AURORA FLAT] Input shape: {input.shape}, scatter_idx={scatter_idx}, gather_idx={gather_idx}", flush=True)
+
     assert input.dim() == 4, f"input must be 4D tensor, got {input.dim()} and shape {input.shape}"
-    
+
     # Handle single process case
-    if not dist.is_initialized() or (group is None and dist.get_world_size() == 1):
+    if not dist.is_initialized():
         return input
-    
+
+    # Handle None group (single-member group that was skipped to avoid CCL deadlock)
+    if group is None:
+        # Single-member groups are no-ops - return input unchanged
+        if dist.is_initialized() and dist.get_rank() == 0:
+            print(f"[SP_AURORA] all_to_all_4D: group is None, returning input unchanged")
+        return input
+
     seq_world_size = dist.get_world_size(group)
     if seq_world_size == 1:
         return input
-    
+
+    # Note: Warmup attempts with barrier cause deadlocks on CCL backend
+    # The real solution is to not use all_to_all_single which uses P2P operations
+
     # Intel GPU: Skip all-to-all entirely due to driver issues
     # if hasattr(torch, 'xpu') and input.is_xpu:
         # if dist.get_rank() == 0:
             # print(f"[Intel GPU] WARNING: Bypassing all_to_all_4D due to driver limitations. Sequence parallelism disabled.")
         # return input
-    
+
     # Ensure tensor is on appropriate device (Intel GPU support)
     if IPEX_AVAILABLE and hasattr(torch, 'xpu') and torch.xpu.is_available():
         if input.device.type != 'xpu':
@@ -56,85 +135,193 @@ def all_to_all_4D(
         bs, shard_seqlen, hc, hs = input.shape
         seqlen = shard_seqlen * seq_world_size
         shard_hc = hc // seq_world_size
-        
+
+        # Setup fine-grained profiling (consistent with hierarchical mode)
+        profiler = get_global_profiler() if PROFILING_AVAILABLE else None
+        fine_grained = profiler and profiler._active
+
         # Intel GPU safety checks
         if hasattr(torch, 'xpu') and input.is_xpu:
             # Validate dimensions
             assert hc % seq_world_size == 0, f"num_heads {hc} must be divisible by world_size {seq_world_size}"
-            # Force contiguous before complex operations
-            if not input.is_contiguous():
-                input = input.contiguous()
             # Check for potential overflow
             total_elements = bs * seqlen * shard_hc * hs
             if total_elements > 2**31 - 1:
                 raise RuntimeError(f"Tensor too large for Intel GPU: {total_elements} elements")
-        
-        # Intel GPU workaround: Skip complex reshape operations
-        if hasattr(torch, 'xpu') and input.is_xpu:
-            # For Intel GPU, use a simpler approach that avoids the problematic reshape pattern
-            # Simply return the input unchanged if world_size is small
-            if seq_world_size <= 2:
-                print(f"[Intel GPU] Bypassing all_to_all for small world size {seq_world_size}")
-                return input
-            
+
+        # ========== Fine-grained profiling: Input preparation ==========
+        t0 = time.perf_counter() if fine_grained else None
+
+        # Force contiguous before complex operations
+        if not input.is_contiguous():
+            input = input.contiguous()
+
+        t1 = time.perf_counter() if fine_grained else None
+
         # Reshape to prepare for all-to-all
-        print(f"[DEBUG all_to_all_4D] Rank {dist.get_rank()}: Before reshape, input shape: {input.shape}")
         # (bs, seq_len/P, hc, hs) -> (bs, seq_len/P, P, hc/P, hs) -> (P, seq_len/P, bs, hc/P, hs)
         try:
             # Step 1: Reshape with validation
             input_reshaped = input.reshape(bs, shard_seqlen, seq_world_size, shard_hc, hs)
-            print(f"[DEBUG all_to_all_4D] Rank {dist.get_rank()}: After reshape, shape: {input_reshaped.shape}")
-            
-            # Intel GPU: ensure memory is properly allocated after reshape
-            if hasattr(torch, 'xpu') and input.is_xpu:
-                torch.xpu.synchronize()
-            
+
+            t2 = time.perf_counter() if fine_grained else None
+
             # Step 2: Transpose with explicit contiguous
             input_t = input_reshaped.transpose(0, 2).contiguous()
-            
-            print(f"[DEBUG all_to_all_4D] Rank {dist.get_rank()}: After transpose, shape: {input_t.shape}")
+
+            t3 = time.perf_counter() if fine_grained else None
+
         except RuntimeError as e:
             raise RuntimeError(
                 f"Failed to reshape in all_to_all_4D forward. "
                 f"Input shape: {input.shape}, Target reshape: ({bs}, {shard_seqlen}, {seq_world_size}, {shard_hc}, {hs}). "
                 f"Error: {str(e)}"
             )
-        
+
         output = torch.empty_like(input_t)
+
+        t4 = time.perf_counter() if fine_grained else None
+
         # Perform all-to-all
-        print(f"[DEBUG all_to_all_4D] Rank {dist.get_rank()}: Before all-to-all communication")
         if seq_world_size > 1:
-            dist.all_to_all_single(output, input_t, group=group)
-            print(f"[DEBUG all_to_all_4D] Rank {dist.get_rank()}: After all-to-all communication")
-            if use_sync:
-                if hasattr(torch, 'xpu') and input.device.type == 'xpu':
-                    torch.xpu.synchronize()
-                elif input.device.type == 'cuda':
-                    torch.cuda.synchronize()
+            # For CCL backend on Intel GPU, use dist.all_to_all with tensor lists instead of all_to_all_single
+            # all_to_all_single uses P2P operations that aren't initialized, but all_to_all uses collectives
+            if hasattr(torch, 'xpu') and input.device.type == 'xpu':
+                rank = dist.get_rank()
+                if rank == 0:
+                    print(f"[SP_AURORA] Using dist.all_to_all with tensor lists (avoiding P2P)", flush=True)
+
+                # Split input into list of tensors (one per rank)
+                input_list = list(torch.chunk(input_t, seq_world_size, dim=0))
+                output_list = [torch.empty_like(input_list[0]) for _ in range(seq_world_size)]
+
+                if rank == 0:
+                    print(f"[SP_AURORA] About to call dist.all_to_all", flush=True)
+
+                # Use all_to_all which uses collective operations instead of P2P
+                dist.all_to_all(output_list, input_list, group=group)
+
+                if rank == 0:
+                    print(f"[SP_AURORA] dist.all_to_all completed", flush=True)
+
+                # Stack output back into single tensor
+                output = torch.cat(output_list, dim=0)
+            else:
+                dist.all_to_all_single(output, input_t, group=group)
+
+            t5 = time.perf_counter() if fine_grained else None
+
+            # Intel GPU: Always sync after all-to-all to ensure completion
+            if hasattr(torch, 'xpu') and input.device.type == 'xpu':
+                torch.xpu.synchronize()
+            elif use_sync and input.device.type == 'cuda':
+                torch.cuda.synchronize()
+
+            t6 = time.perf_counter() if fine_grained else None
+
         else:
             output = input_t
-        
+            t5 = time.perf_counter() if fine_grained else None
+            t6 = t5  # No sync needed for single rank
+
         # Reshape back to desired output shape
         try:
-            # Intel GPU: synchronize before complex reshape
-            if hasattr(torch, 'xpu') and output.is_xpu:
-                torch.xpu.synchronize()
-            
             # Step 1: First reshape
             output_reshaped = output.reshape(seqlen, bs, shard_hc, hs)
-            
+
+            t7 = time.perf_counter() if fine_grained else None
+
             # Step 2: Transpose and make contiguous
             output_transposed = output_reshaped.transpose(0, 1).contiguous()
-            
-            # Step 3: Final reshape 
+
+            # Step 3: Final reshape
             output_final = output_transposed.reshape(bs, seqlen, shard_hc, hs)
-            
-            # Intel GPU: final sync
-            if hasattr(torch, 'xpu') and output_final.is_xpu:
-                torch.xpu.synchronize()
-                
+
+            t8 = time.perf_counter() if fine_grained else None
+
+            # ========== Record fine-grained profiling data ==========
+            if fine_grained:
+                a2a_input_shape = input_t.shape
+                a2a_output_shape = output.shape
+                bytes_per_elem = input_t.element_size()
+
+                # Record each phase separately (consistent with hierarchical mode)
+                profiler.record_all_to_all(
+                    input_shape=input.shape,
+                    output_shape=input.shape,
+                    time_ms=(t1 - t0) * 1000,
+                    layer_name="flat_fwd_input_contiguous",
+                    bytes_per_element=bytes_per_elem,
+                    process_group=group
+                )
+                profiler.record_all_to_all(
+                    input_shape=input.shape,
+                    output_shape=input_reshaped.shape,
+                    time_ms=(t2 - t1) * 1000,
+                    layer_name="flat_fwd_input_reshape",
+                    bytes_per_element=bytes_per_elem,
+                    process_group=group
+                )
+                profiler.record_all_to_all(
+                    input_shape=input_reshaped.shape,
+                    output_shape=input_t.shape,
+                    time_ms=(t3 - t2) * 1000,
+                    layer_name="flat_fwd_input_transpose",
+                    bytes_per_element=bytes_per_elem,
+                    process_group=group
+                )
+                profiler.record_all_to_all(
+                    input_shape=input_t.shape,
+                    output_shape=output.shape,
+                    time_ms=(t4 - t3) * 1000,
+                    layer_name="flat_fwd_alloc_output",
+                    bytes_per_element=bytes_per_elem,
+                    process_group=group
+                )
+                profiler.record_all_to_all(
+                    input_shape=a2a_input_shape,
+                    output_shape=a2a_output_shape,
+                    time_ms=(t5 - t4) * 1000,
+                    layer_name="flat_fwd_all_to_all_comm",  # Real communication
+                    bytes_per_element=bytes_per_elem,
+                    process_group=group
+                )
+                profiler.record_all_to_all(
+                    input_shape=a2a_output_shape,
+                    output_shape=a2a_output_shape,
+                    time_ms=(t6 - t5) * 1000,
+                    layer_name="flat_fwd_xpu_sync",
+                    bytes_per_element=bytes_per_elem,
+                    process_group=group
+                )
+                profiler.record_all_to_all(
+                    input_shape=output.shape,
+                    output_shape=output_reshaped.shape,
+                    time_ms=(t7 - t6) * 1000,
+                    layer_name="flat_fwd_output_reshape",
+                    bytes_per_element=bytes_per_elem,
+                    process_group=group
+                )
+                profiler.record_all_to_all(
+                    input_shape=output_reshaped.shape,
+                    output_shape=output_final.shape,
+                    time_ms=(t8 - t7) * 1000,
+                    layer_name="flat_fwd_output_transpose",
+                    bytes_per_element=bytes_per_elem,
+                    process_group=group
+                )
+                # Also record total time for convenience
+                profiler.record_all_to_all(
+                    input_shape=input.shape,
+                    output_shape=output_final.shape,
+                    time_ms=(t8 - t0) * 1000,
+                    layer_name="flat_fwd_total",
+                    bytes_per_element=bytes_per_elem,
+                    process_group=group
+                )
+
             return output_final
-            
+
         except RuntimeError as e:
             raise RuntimeError(
                 f"Failed to reshape output in all_to_all_4D forward. "
@@ -161,12 +348,36 @@ def all_to_all_4D(
         output = torch.empty_like(input_t)
         # Perform all-to-all
         if seq_world_size > 1:
+            # Profile the all-to-all operation
+            profiler = get_global_profiler() if PROFILING_AVAILABLE else None
+            if profiler and profiler._active:
+                # Record input/output shapes for profiling
+                a2a_input_shape = input_t.shape
+                a2a_output_shape = output.shape
+                
+                # Time the all-to-all operation
+                start_time = time.time()
+            
             dist.all_to_all_single(output, input_t, group=group)
-            if use_sync:
-                if hasattr(torch, 'xpu') and input.device.type == 'xpu':
-                    torch.xpu.synchronize()
-                elif input.device.type == 'cuda':
-                    torch.cuda.synchronize()
+            
+            # Intel GPU: Always sync after all-to-all to ensure completion
+            if hasattr(torch, 'xpu') and input.device.type == 'xpu':
+                torch.xpu.synchronize()
+            elif use_sync and input.device.type == 'cuda':
+                torch.cuda.synchronize()
+            
+            # Record profiling data
+            if profiler and profiler._active:
+                end_time = time.time()
+                time_ms = (end_time - start_time) * 1000
+                profiler.record_all_to_all(
+                    input_shape=a2a_input_shape,
+                    output_shape=a2a_output_shape,
+                    time_ms=time_ms,
+                    layer_name=f"all_to_all_4D_backward_scatter{scatter_idx}_gather{gather_idx}",
+                    bytes_per_element=input_t.element_size(),
+                    process_group=group
+                )
         else:
             output = input_t
         
@@ -281,12 +492,36 @@ def all_to_all_5D(
         output = torch.empty_like(input_t)
         # Perform all-to-all
         if seq_world_size > 1:
+            # Profile the all-to-all operation
+            profiler = get_global_profiler() if PROFILING_AVAILABLE else None
+            if profiler and profiler._active:
+                # Record input/output shapes for profiling
+                a2a_input_shape = input_t.shape
+                a2a_output_shape = output.shape
+                
+                # Time the all-to-all operation
+                start_time = time.time()
+            
             dist.all_to_all_single(output, input_t, group=group)
-            if use_sync:
-                if hasattr(torch, 'xpu') and input.device.type == 'xpu':
-                    torch.xpu.synchronize()
-                elif input.device.type == 'cuda':
-                    torch.cuda.synchronize()
+            
+            # Intel GPU: Always sync after all-to-all to ensure completion
+            if hasattr(torch, 'xpu') and input.device.type == 'xpu':
+                torch.xpu.synchronize()
+            elif use_sync and input.device.type == 'cuda':
+                torch.cuda.synchronize()
+            
+            # Record profiling data
+            if profiler and profiler._active:
+                end_time = time.time()
+                time_ms = (end_time - start_time) * 1000
+                profiler.record_all_to_all(
+                    input_shape=a2a_input_shape,
+                    output_shape=a2a_output_shape,
+                    time_ms=time_ms,
+                    layer_name=f"all_to_all_5D_forward_scatter{scatter_idx}_gather{gather_idx}",
+                    bytes_per_element=input_t.element_size(),
+                    process_group=group
+                )
         else:
             output = input_t
         
@@ -316,12 +551,36 @@ def all_to_all_5D(
         output = torch.empty_like(input_t)
         # Perform all-to-all
         if seq_world_size > 1:
+            # Profile the all-to-all operation
+            profiler = get_global_profiler() if PROFILING_AVAILABLE else None
+            if profiler and profiler._active:
+                # Record input/output shapes for profiling
+                a2a_input_shape = input_t.shape
+                a2a_output_shape = output.shape
+                
+                # Time the all-to-all operation
+                start_time = time.time()
+            
             dist.all_to_all_single(output, input_t, group=group)
-            if use_sync:
-                if hasattr(torch, 'xpu') and input.device.type == 'xpu':
-                    torch.xpu.synchronize()
-                elif input.device.type == 'cuda':
-                    torch.cuda.synchronize()
+            
+            # Intel GPU: Always sync after all-to-all to ensure completion
+            if hasattr(torch, 'xpu') and input.device.type == 'xpu':
+                torch.xpu.synchronize()
+            elif use_sync and input.device.type == 'cuda':
+                torch.cuda.synchronize()
+            
+            # Record profiling data
+            if profiler and profiler._active:
+                end_time = time.time()
+                time_ms = (end_time - start_time) * 1000
+                profiler.record_all_to_all(
+                    input_shape=a2a_input_shape,
+                    output_shape=a2a_output_shape,
+                    time_ms=time_ms,
+                    layer_name=f"all_to_all_5D_backward_scatter{scatter_idx}_gather{gather_idx}",
+                    bytes_per_element=input_t.element_size(),
+                    process_group=group
+                )
         else:
             output = input_t
         

@@ -2,13 +2,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # Adapted for Intel GPU support
 
+import os
+import time
 import torch
 from typing import Any, Optional, Tuple
 from torch import Tensor
 import torch.distributed as dist
 import torch.nn.functional as F
 from ..comm.all_to_all import SeqAllToAll4D
+from ..profiling.all_to_all_profiler import get_global_profiler, PROFILING_DISABLED
 from enum import Enum
+
+# Environment variable to enable SDPA profiling (ignored if PROFILING_DISABLED)
+SDPA_PROFILING_ENABLED = (
+    not PROFILING_DISABLED and
+    os.environ.get('SP_AURORA_PROFILE_SDPA', 'false').lower() in ['true', '1', 'yes']
+)
 
 try:
     import intel_extension_for_pytorch as ipex
@@ -227,27 +236,257 @@ class UlyssesAttention(torch.nn.Module):
         
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** -0.5
-        
-        # Compute local attention
-        context_layer = self.attn_fn(
-            q, k, v,
-            dropout_p=dropout_p,
-            softmax_scale=softmax_scale,
-            causal=causal,
-            window_size=window_size,
-            softcap=softcap,
-            alibi_slopes=alibi_slopes,
-            deterministic=deterministic,
-            return_attn_probs=return_attn_probs,
-        )
-        
+
+        # Compute local attention with optional profiling
+        if SDPA_PROFILING_ENABLED:
+            # Synchronize before timing for accurate measurement on XPU
+            if hasattr(torch, 'xpu') and torch.xpu.is_available():
+                torch.xpu.synchronize()
+
+            sdpa_start = time.perf_counter()
+
+            context_layer = self.attn_fn(
+                q, k, v,
+                dropout_p=dropout_p,
+                softmax_scale=softmax_scale,
+                causal=causal,
+                window_size=window_size,
+                softcap=softcap,
+                alibi_slopes=alibi_slopes,
+                deterministic=deterministic,
+                return_attn_probs=return_attn_probs,
+            )
+
+            # Synchronize after for accurate timing
+            if hasattr(torch, 'xpu') and torch.xpu.is_available():
+                torch.xpu.synchronize()
+
+            sdpa_end = time.perf_counter()
+            sdpa_time_ms = (sdpa_end - sdpa_start) * 1000
+
+            # Record SDPA timing using global profiler
+            profiler = get_global_profiler()
+            profiler.record_all_to_all(
+                input_shape=tuple(q.shape),
+                output_shape=tuple(q.shape),
+                time_ms=sdpa_time_ms,
+                layer_name="sdpa_core_attention",
+                bytes_per_element=q.element_size(),
+                process_group=self.spg
+            )
+        else:
+            context_layer = self.attn_fn(
+                q, k, v,
+                dropout_p=dropout_p,
+                softmax_scale=softmax_scale,
+                causal=causal,
+                window_size=window_size,
+                softcap=softcap,
+                alibi_slopes=alibi_slopes,
+                deterministic=deterministic,
+                return_attn_probs=return_attn_probs,
+            )
+
         if isinstance(context_layer, tuple):
             context_layer = context_layer[0]
-        
+
         # All-to-all to redistribute back
         # (bs, seq_len, num_heads/P, head_dim) -> (bs, seq_len/P, num_heads, head_dim)
         output = SeqAllToAll4D.apply(
             self.spg, context_layer, self.gather_idx, self.scatter_idx, self.use_sync
         )
-        
+
+        return output
+
+
+class HierarchicalUlyssesAttention(UlyssesAttention):
+    """
+    Hierarchical Ulysses Attention optimized for Aurora GPU topology.
+
+    Extends UlyssesAttention with hierarchical all-to-all communication
+    that exploits fast intra-GPU links and parallelizes inter-GPU transfers.
+
+    Optionally supports async computation overlap when enabled.
+
+    Arguments:
+        sequence_process_group (ProcessGroup): sequence parallel process group
+        scatter_idx (int): scatter_idx for all2all comm (default: 2)
+        gather_idx (int): gather_idx for all2all comm (default: 1)
+        use_sync (bool): whether to synchronize after all-to-all
+        attn_type (AttnType): attention implementation type
+        tiles_per_gpu (int): number of tiles per GPU (default: 2 for Aurora)
+        enable_async_overlap (bool): enable async computation overlap (default: False)
+    """
+
+    def __init__(
+        self,
+        sequence_process_group: dist.ProcessGroup = None,
+        scatter_idx: int = 2,
+        gather_idx: int = 1,
+        use_sync: bool = False,
+        attn_type: AttnType = AttnType.TORCH,
+        tiles_per_gpu: int = 2,
+        enable_async_overlap: bool = False,
+    ) -> None:
+        super().__init__(
+            sequence_process_group, scatter_idx, gather_idx, use_sync, attn_type
+        )
+        self.tiles_per_gpu = tiles_per_gpu
+        self.enable_async_overlap = enable_async_overlap
+
+        # Import hierarchical components
+        from sp_aurora.comm.hierarchical_alltoall import hierarchical_ulysses_alltoall_4D
+        from sp_aurora.comm.async_alltoall import AsyncHierarchicalAllToAll
+        from sp_aurora.globals import (
+            get_tile_groups,
+            get_cross_gpu_groups,
+            setup_hierarchical_process_groups,
+        )
+
+        self.hierarchical_alltoall_fn = hierarchical_ulysses_alltoall_4D
+        self.async_alltoall_cls = AsyncHierarchicalAllToAll
+
+        # Setup hierarchical process groups if not already done
+        try:
+            setup_hierarchical_process_groups(
+                tiles_per_gpu=tiles_per_gpu,
+                process_group=sequence_process_group,
+                backend='ccl'
+            )
+            self.tile_groups = get_tile_groups()
+            self.cross_gpu_groups = get_cross_gpu_groups()
+        except Exception:
+            # Fallback if hierarchical setup fails
+            self.tile_groups = None
+            self.cross_gpu_groups = None
+
+    def forward(
+        self,
+        query: Tensor,
+        key: Tensor,
+        value: Tensor,
+        dropout_p: float = 0.0,
+        softmax_scale: Optional[float] = None,
+        causal: bool = False,
+        window_size: Tuple[int, int] = (-1, -1),
+        softcap: float = 0.0,
+        alibi_slopes: Optional[Tensor] = None,
+        deterministic: bool = False,
+        return_attn_probs: bool = False,
+        *args: Any
+    ) -> Tensor:
+        """
+        Forward pass with hierarchical all-to-all communication.
+
+        Arguments:
+            query (Tensor): query input (bs, seq_len/P, num_heads, head_dim)
+            key (Tensor): key input
+            value (Tensor): value input
+            [other args same as UlyssesAttention]
+
+        Returns:
+            output (Tensor): context output (bs, seq_len/P, num_heads, head_dim)
+        """
+        # Handle single GPU case - use parent implementation
+        if not dist.is_initialized() or dist.get_world_size(self.spg) == 1:
+            return super().forward(
+                query, key, value, dropout_p, softmax_scale, causal,
+                window_size, softcap, alibi_slopes, deterministic,
+                return_attn_probs, *args
+            )
+
+        # Use hierarchical all-to-all for forward redistribution
+        # (bs, seq_len/P, num_heads, head_dim) -> (bs, seq_len, num_heads/P, head_dim)
+        if self.enable_async_overlap and self.cross_gpu_groups is not None:
+            # V-First async optimization: overlap V's P2P with Q/K processing
+            from sp_aurora.comm.hierarchical_alltoall import (
+                hierarchical_phase1_async,
+                hierarchical_batched_qkv_alltoall,
+            )
+            v_handle = hierarchical_phase1_async(
+                value, self.scatter_idx, self.gather_idx, self.spg,
+                self.use_sync, self.tiles_per_gpu, self.cross_gpu_groups,
+            )
+            q, k, v = hierarchical_batched_qkv_alltoall(
+                query, key, v_handle, self.scatter_idx, self.gather_idx,
+                self.spg, self.use_sync, self.tiles_per_gpu, self.cross_gpu_groups,
+            )
+        else:
+            # Standard synchronous hierarchical all-to-all
+            q = self.hierarchical_alltoall_fn(
+                query, self.scatter_idx, self.gather_idx, self.spg, self.use_sync,
+                self.tiles_per_gpu, self.tile_groups, self.cross_gpu_groups
+            )
+            k = self.hierarchical_alltoall_fn(
+                key, self.scatter_idx, self.gather_idx, self.spg, self.use_sync,
+                self.tiles_per_gpu, self.tile_groups, self.cross_gpu_groups
+            )
+            v = self.hierarchical_alltoall_fn(
+                value, self.scatter_idx, self.gather_idx, self.spg, self.use_sync,
+                self.tiles_per_gpu, self.tile_groups, self.cross_gpu_groups
+            )
+
+        if softmax_scale is None:
+            softmax_scale = q.shape[-1] ** -0.5
+
+        # Compute local attention with optional profiling
+        if SDPA_PROFILING_ENABLED:
+            # Synchronize before timing for accurate measurement on XPU
+            if hasattr(torch, 'xpu') and torch.xpu.is_available():
+                torch.xpu.synchronize()
+
+            sdpa_start = time.perf_counter()
+
+            context_layer = self.attn_fn(
+                q, k, v,
+                dropout_p=dropout_p,
+                softmax_scale=softmax_scale,
+                causal=causal,
+                window_size=window_size,
+                softcap=softcap,
+                alibi_slopes=alibi_slopes,
+                deterministic=deterministic,
+                return_attn_probs=return_attn_probs,
+            )
+
+            # Synchronize after for accurate timing
+            if hasattr(torch, 'xpu') and torch.xpu.is_available():
+                torch.xpu.synchronize()
+
+            sdpa_end = time.perf_counter()
+            sdpa_time_ms = (sdpa_end - sdpa_start) * 1000
+
+            # Record SDPA timing using global profiler
+            profiler = get_global_profiler()
+            profiler.record_all_to_all(
+                input_shape=tuple(q.shape),
+                output_shape=tuple(q.shape),
+                time_ms=sdpa_time_ms,
+                layer_name="sdpa_core_attention_hierarchical",
+                bytes_per_element=q.element_size(),
+                process_group=self.spg
+            )
+        else:
+            context_layer = self.attn_fn(
+                q, k, v,
+                dropout_p=dropout_p,
+                softmax_scale=softmax_scale,
+                causal=causal,
+                window_size=window_size,
+                softcap=softcap,
+                alibi_slopes=alibi_slopes,
+                deterministic=deterministic,
+                return_attn_probs=return_attn_probs,
+            )
+
+        if isinstance(context_layer, tuple):
+            context_layer = context_layer[0]
+
+        # Hierarchical all-to-all to redistribute back
+        # (bs, seq_len, num_heads/P, head_dim) -> (bs, seq_len/P, num_heads, head_dim)
+        output = self.hierarchical_alltoall_fn(
+            context_layer, self.gather_idx, self.scatter_idx, self.spg, self.use_sync,
+            self.tiles_per_gpu, self.tile_groups, self.cross_gpu_groups
+        )
+
         return output

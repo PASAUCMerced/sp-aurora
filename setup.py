@@ -68,6 +68,15 @@ if build_sycl:
     )
     cmdclass['build_ext'] = CMakeBuild
 
+# Fused kernel build - DISABLED
+# Benchmark results (2026-01-11) showed PyTorch fallback is faster for all practical sizes.
+# Keeping code for reference but not building by default.
+# To enable: BUILD_FUSED_KERNELS=1 pip install -e .
+# build_fused_kernels = os.environ.get('BUILD_FUSED_KERNELS', '0') == '1'
+# if build_fused_kernels:
+#     ext_modules.append(CMakeExtension('sp_aurora.fused_phase1', 'csrc'))
+#     cmdclass['build_ext'] = CMakeBuild
+
 setup(
     name="sp_aurora",
     version="0.1",
@@ -84,6 +93,10 @@ setup(
         'sycl': [
             'pybind11>=2.6.0',
             'cmake>=3.20.0',
+        ],
+        'fused': [
+            'pybind11>=2.6.0',
+            'cmake>=3.18.0',
         ]
     },
     python_requires=">=3.7",

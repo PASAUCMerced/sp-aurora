@@ -5,12 +5,28 @@ Based on the Ulysses attention pattern from yunchang library, adapted for Intel 
 using oneCCL for all-to-all communication and Intel Extension for PyTorch (IPEX).
 """
 
+import os
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
+import time
 from typing import Optional, Tuple, Any
 from .utils import update_out_and_lse, get_default_args
 import intel_extension_for_pytorch as ipex
+
+# Import profiling support
+try:
+    from sp_aurora.profiling import get_global_profiler
+    from sp_aurora.profiling.all_to_all_profiler import PROFILING_DISABLED
+    PROFILING_AVAILABLE = not PROFILING_DISABLED
+except ImportError:
+    PROFILING_AVAILABLE = False
+    PROFILING_DISABLED = True
+    def get_global_profiler():
+        return None
+
+# Check if Ulysses profiling should be skipped via environment variable
+SKIP_ULYSSES_PROFILING = PROFILING_DISABLED or os.environ.get('SKIP_ULYSSES_PROFILING', '0') in ['1', 'true', 'True', 'yes']
 
 # Import the new class-based implementation
 from .ulysses.attn_layer import UlyssesAttention, AttnType
@@ -100,7 +116,31 @@ def intel_all_to_all_4d(
         
         # Perform all-to-all
         output = torch.empty_like(input_t)
+
+        # Profile the all-to-all operation (if not skipped via environment variable)
+        profiler = get_global_profiler() if (PROFILING_AVAILABLE and not SKIP_ULYSSES_PROFILING) else None
+        if profiler and profiler._active:
+            # Record input/output shapes for profiling
+            a2a_input_shape = input_t.shape
+            a2a_output_shape = output.shape
+
+            # Time the all-to-all operation
+            start_time = time.time()
+
         dist.all_to_all_single(output, input_t, group=group)
+
+        # Record profiling data
+        if profiler and profiler._active:
+            end_time = time.time()
+            time_ms = (end_time - start_time) * 1000
+            profiler.record_all_to_all(
+                input_shape=a2a_input_shape,
+                output_shape=a2a_output_shape,
+                time_ms=time_ms,
+                layer_name=f"intel_all_to_all_4d_forward_scatter{scatter_idx}_gather{gather_idx}",
+                bytes_per_element=input_t.element_size(),
+                process_group=group
+            )
         
         # Reshape back to desired output shape
         # (P, seq_len/P, bs, num_heads/P, head_dim) -> (seq_len, bs, num_heads/P, head_dim)

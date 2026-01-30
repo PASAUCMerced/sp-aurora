@@ -72,8 +72,15 @@ from .intel_ulysses_attn import (
 )
 
 # Import new class-based Ulysses attention
-from .ulysses.attn_layer import UlyssesAttention
+from .ulysses.attn_layer import UlyssesAttention, HierarchicalUlyssesAttention
 from .comm.all_to_all import SeqAllToAll4D as SeqAllToAll4D_v2, SeqAllToAll5D
+
+# Import hierarchical all-to-all implementations
+from .comm.hierarchical_alltoall import (
+    hierarchical_ulysses_alltoall_4D,
+    HierarchicalSeqAllToAll4D,
+)
+from .comm.async_alltoall import AsyncHierarchicalAllToAll
 
 # Defer print to avoid MPI initialization issues
 # print("Using Intel GPU backend for Ring Flash Attention and Ulysses Attention")
@@ -113,7 +120,19 @@ except ImportError:
         return False
 
 # Import yunchang-compatible features
-from .globals import PROCESS_GROUP, set_seq_parallel_pg, HAS_LONG_CTX_ATTN, HAS_FLASH_ATTN, HAS_SPARSE_SAGE_ATTENTION
+from .globals import (
+    PROCESS_GROUP,
+    set_seq_parallel_pg,
+    HAS_LONG_CTX_ATTN,
+    HAS_FLASH_ATTN,
+    HAS_SPARSE_SAGE_ATTENTION,
+    # NEW: Hierarchical process group helpers
+    setup_hierarchical_process_groups,
+    get_tile_groups,
+    get_cross_gpu_groups,
+    is_hierarchical_initialized,
+    get_tiles_per_gpu,
+)
 from .kernels import AttnType, select_flash_attn_impl, pytorch_attn_forward, pytorch_attn_func
 from .hybrid import LongContextAttention
 from .ring_pytorch_attn import ring_pytorch_attn_func, ring_pytorch_attn_forward
