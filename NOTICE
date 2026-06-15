@@ -1,34 +1,56 @@
 sp-aurora
-Copyright (c) 2026 UC Merced PASA Lab and Bin Ma
+Copyright 2026 UC Merced PASA Lab; Bin Ma, Xingjian Ding, Pengfei Su, and Dong Li
 
-This product includes software developed by third parties. The components
-listed below retain the copyright of their original authors and are
-distributed under their respective licenses.
+This product is licensed under the Apache License, Version 2.0 (see the LICENSE
+file).
+
+================================================================================
+Third-party components
+================================================================================
+
+This product includes and is derived from software originally licensed under
+the MIT License. As required by that license, the following copyright and
+permission notices are retained. They apply to the corresponding components
+listed below; the project as a whole is distributed under Apache-2.0.
 
 --------------------------------------------------------------------------------
 1. ring-flash-attention
    Copyright (c) 2024 Zilin Zhu
-   License: MIT
    Source: https://github.com/zhuzilin/ring-flash-attention
 
    sp-aurora is derived from ring-flash-attention. Significant portions of the
    ring attention and flash attention logic originate from that project.
 
---------------------------------------------------------------------------------
 2. DeepSpeed-Ulysses sequence parallelism
    Copyright (c) Microsoft Corporation and Jiarui Fang
-   License: MIT / Apache-2.0 (as distributed by the upstream projects)
-
    Files:
      - sp_aurora/ulysses/attn_layer.py
      - sp_aurora/comm/all_to_all.py
 
---------------------------------------------------------------------------------
 3. Intel-contributed communication kernels
    Copyright (c) Intel Corporation
-   License: MIT
-
    Files:
      - sp_aurora/comm/async_alltoall.py
      - sp_aurora/comm/hierarchical_alltoall.py
+
+--------------------------------------------------------------------------------
+MIT License (applies to the components listed above)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 --------------------------------------------------------------------------------

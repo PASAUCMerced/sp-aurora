@@ -8,6 +8,9 @@ version = "0.1.6"
 authors = [
   { name="UC Merced PASA Lab" },
   { name="Bin Ma", email="mabin971110@gmail.com" },
+  { name="Xingjian Ding" },
+  { name="Pengfei Su" },
+  { name="Dong Li" },
 ]
 description = "Ring attention implementation with flash attention for Intel GPUs (XPU)."
 readme = "README.md"
@@ -15,7 +18,7 @@ license = { file = "LICENSE" }
 requires-python = ">=3.8"
 classifiers = [
     "Programming Language :: Python :: 3",
-    "License :: OSI Approved :: MIT License",
+    "License :: OSI Approved :: Apache Software License",
     "Operating System :: OS Independent",
 ]
 dependencies = [

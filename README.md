@@ -146,10 +146,12 @@ We are grateful to the original authors for their work.
 
 ## License
 
-sp-aurora is released under the [MIT License](LICENSE).
+sp-aurora is released under the [Apache License 2.0](LICENSE).
 
-Copyright (c) 2024 Zilin Zhu
-Copyright (c) 2026 UC Merced PASA Lab and Bin Ma
+Copyright 2026 UC Merced PASA Lab; Bin Ma, Xingjian Ding, Pengfei Su, and Dong Li
 
-Third-party components retain the copyright of their respective owners; see the
-[NOTICE](NOTICE) file for details.
+This project is derived from and bundles third-party components originally
+licensed under the MIT License (ring-flash-attention by Zilin Zhu; DeepSpeed-Ulysses
+by Microsoft Corporation and Jiarui Fang; Intel-contributed communication kernels).
+Those components retain the copyright of their respective owners and their MIT
+notices are preserved in the [NOTICE](NOTICE) file.

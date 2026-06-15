@@ -80,9 +80,9 @@ if build_sycl:
 setup(
     name="sp_aurora",
     version="0.1",
-    author="UC Merced PASA Lab and Bin Ma",
+    author="UC Merced PASA Lab; Bin Ma, Xingjian Ding, Pengfei Su, and Dong Li",
     author_email="mabin971110@gmail.com",
-    license="MIT",
+    license="Apache-2.0",
     url="https://github.com/binkma-v/sp-aurora",
     packages=find_packages(),
     ext_modules=ext_modules,
