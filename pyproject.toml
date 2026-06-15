@@ -6,10 +6,12 @@ build-backend = "setuptools.build_meta"
 name = "sp-aurora"
 version = "0.1.6"
 authors = [
-  { name="zhuzilin", email="zhuzilinallen@gmail.com" },
+  { name="UC Merced PASA Lab" },
+  { name="Bin Ma", email="mabin971110@gmail.com" },
 ]
 description = "Ring attention implementation with flash attention for Intel GPUs (XPU)."
 readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.8"
 classifiers = [
     "Programming Language :: Python :: 3",
@@ -23,5 +25,6 @@ dependencies = [
 dynamic = ["optional-dependencies"]
 
 [project.urls]
-Homepage = "https://github.com/zhuzilin/ring-flash-attention"
-Issues = "https://github.com/zhuzilin/ring-flash-attention/issues"
+Homepage = "https://github.com/binkma-v/sp-aurora"
+Issues = "https://github.com/binkma-v/sp-aurora/issues"
+"Upstream (ring-flash-attention)" = "https://github.com/zhuzilin/ring-flash-attention"

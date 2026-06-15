@@ -1,0 +1,34 @@
+sp-aurora
+Copyright (c) 2026 UC Merced PASA Lab and Bin Ma
+
+This product includes software developed by third parties. The components
+listed below retain the copyright of their original authors and are
+distributed under their respective licenses.
+
+--------------------------------------------------------------------------------
+1. ring-flash-attention
+   Copyright (c) 2024 Zilin Zhu
+   License: MIT
+   Source: https://github.com/zhuzilin/ring-flash-attention
+
+   sp-aurora is derived from ring-flash-attention. Significant portions of the
+   ring attention and flash attention logic originate from that project.
+
+--------------------------------------------------------------------------------
+2. DeepSpeed-Ulysses sequence parallelism
+   Copyright (c) Microsoft Corporation and Jiarui Fang
+   License: MIT / Apache-2.0 (as distributed by the upstream projects)
+
+   Files:
+     - sp_aurora/ulysses/attn_layer.py
+     - sp_aurora/comm/all_to_all.py
+
+--------------------------------------------------------------------------------
+3. Intel-contributed communication kernels
+   Copyright (c) Intel Corporation
+   License: MIT
+
+   Files:
+     - sp_aurora/comm/async_alltoall.py
+     - sp_aurora/comm/hierarchical_alltoall.py
+--------------------------------------------------------------------------------

@@ -80,8 +80,10 @@ if build_sycl:
 setup(
     name="sp_aurora",
     version="0.1",
-    author="zhuzilin",
-    url="https://github.com/zhuzilin/ring-flash-attention",
+    author="UC Merced PASA Lab and Bin Ma",
+    author_email="mabin971110@gmail.com",
+    license="MIT",
+    url="https://github.com/binkma-v/sp-aurora",
     packages=find_packages(),
     ext_modules=ext_modules,
     cmdclass=cmdclass,

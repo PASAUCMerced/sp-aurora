@@ -19,8 +19,8 @@ pip install ring-flash-attn
 
 Or build from source:
 ```bash
-git clone https://github.com/zhuzilin/ring-flash-attention.git
-cd ring-flash-attention
+git clone https://github.com/binkma-v/sp-aurora.git
+cd sp-aurora
 pip install .
 ```
 
@@ -33,7 +33,7 @@ To enable SYCL acceleration for Intel GPUs:
 source /opt/intel/oneapi/setvars.sh
 
 # Build with SYCL support
-cd ring-flash-attention
+cd sp-aurora
 bash sp_aurora/sycl_bindings/build.sh
 pip install .
 ```
@@ -132,4 +132,24 @@ For Intel GPU specific issues:
 3. Use MPI launchers for better multi-node scaling
 4. Check XPU availability with `torch.xpu.is_available()`
 
-For more details, see the [documentation](https://github.com/zhuzilin/ring-flash-attention).
+For more details, see the [documentation](https://github.com/binkma-v/sp-aurora).
+
+## Acknowledgements
+
+sp-aurora is derived from [ring-flash-attention](https://github.com/zhuzilin/ring-flash-attention)
+by Zilin Zhu, and additionally incorporates code from:
+
+- **DeepSpeed-Ulysses** sequence parallelism — © Microsoft Corporation and Jiarui Fang
+- **Intel-contributed** all-to-all communication kernels — © Intel Corporation
+
+We are grateful to the original authors for their work.
+
+## License
+
+sp-aurora is released under the [MIT License](LICENSE).
+
+Copyright (c) 2024 Zilin Zhu
+Copyright (c) 2026 UC Merced PASA Lab and Bin Ma
+
+Third-party components retain the copyright of their respective owners; see the
+[NOTICE](NOTICE) file for details.
