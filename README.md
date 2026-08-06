@@ -148,7 +148,8 @@ We are grateful to the original authors for their work.
 
 sp-aurora is released under the [Apache License 2.0](LICENSE).
 
-Copyright 2026 UC Merced PASA Lab; Bin Ma, Xingjian Ding, Pengfei Su, and Dong Li
+Copyright 2026 UC Merced PASA Lab and Argonne National Laboratory;
+Bin Ma, Xingjian Ding, Tekin Bicer, Pengfei Su, and Dong Li
 
 This project is derived from and bundles third-party components originally
 licensed under the MIT License (ring-flash-attention by Zilin Zhu; DeepSpeed-Ulysses
