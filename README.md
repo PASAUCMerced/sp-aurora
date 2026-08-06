@@ -1,158 +1,71 @@
-# Ring Flash Attention for Intel GPUs
+# CoCoDiff — artifact for the communication library
 
-Ring Flash Attention implementation optimized for Intel GPUs (XPU) using Intel Extension for PyTorch and oneCCL backend.
+Artifact for **"CoCoDiff: Optimizing Collective Communications for Distributed
+Diffusion Transformer Inference Under Ulysses Sequence Parallelism"**
+(Bin Ma, Xingjian Ding, Tekin Bicer, Pengfei Su, Dong Li).
 
-## Features
+This repository is `sp_aurora`, the sequence-parallel communication library for
+Intel GPUs. It implements the paper's three mechanisms; the companion
+repository **xDit-intel** is the inference engine that drives the DiT models and
+imports this package at run time. Both are required.
 
-- **Intel GPU Optimized**: Native support for Intel Data Center GPU Max series
-- **SYCL Flash Attention**: Optimized SYCL kernels with 2-5x speedup over Python implementation
-- **Ring Attention**: Basic ring attention implementation
-- **Variable Length Support**: Efficient handling of packed sequences
-- **MPI Compatibility**: Works with both `torchrun` and `mpiexec` launchers
-- **Hugging Face Integration**: Drop-in replacement for transformer models
+`sp_aurora` began as a fork of
+[ring-flash-attention](https://github.com/zhuzilin/ring-flash-attention); its
+original library README is preserved as
+[`README_sp_aurora_library.md`](README_sp_aurora_library.md).
+
+## The three mechanisms
+
+| Mechanism | Where |
+| --- | --- |
+| **TAPA** — splits each Ulysses all-to-all into an intra-GPU tile-to-tile phase (peer = `rank XOR 1`) and an inter-GPU phase run as two parallel 6-rank Xe Link rings, split by tile parity | `sp_aurora/comm/hierarchical_alltoall.py` |
+| **V-First scheduling** — launches `V`'s phase-1 exchange on a background thread so it overlaps `Q`/`K` normalisation and RoPE | `sp_aurora/comm/hierarchical_alltoall.py` (`hierarchical_phase1_async`) |
+| **V-Major selective communication** — an L1 metric over cached `v` selects the active token projections, their indices are shared by all-gather, and only that subset crosses the inter-GPU links | `sp_aurora/comm/phase2_cache.py` |
+
+Aurora's hierarchy is 185 GB/s between the two tiles of a GPU, 15 GB/s between
+GPUs over Xe Link, and 25 GB/s per Slingshot-11 NIC between nodes — a 12×
+spread that a flat all-to-all ignores.
 
 ## Installation
 
-```bash
-pip install ring-flash-attn
-```
-
-Or build from source:
-```bash
-git clone https://github.com/binkma-v/sp-aurora.git
-cd sp-aurora
-pip install .
-```
-
-### Building with SYCL Support
-
-To enable SYCL acceleration for Intel GPUs:
+Requires Aurora (or another Intel Data Center GPU Max system) with the oneAPI
+and frameworks modules.
 
 ```bash
-# Ensure Intel oneAPI toolkit is installed and environment is set
-source /opt/intel/oneapi/setvars.sh
+module use /soft/modulefiles/
+module load frameworks/2025.3.1
+module load oneapi/release/2025.3.1
 
-# Build with SYCL support
-cd sp-aurora
-bash sp_aurora/sycl_bindings/build.sh
-pip install .
+# --system-site-packages matters: torch, IPEX and oneCCL come from the module
+python -m venv --system-site-packages $HOME/venv/diff
+source $HOME/venv/diff/bin/activate
+
+bash sp_aurora/sycl/build.sh
+BUILD_SYCL=1 pip install -e .
 ```
 
-## Quick Start
+The SYCL kernels are optional. `sp_aurora/intel_flash_attn_sycl.py` wraps their
+import in `try/except` and falls back to the oneDNN and PyTorch paths, so the
+package works without building them — you will simply see a warning.
 
-```python
-import torch
-import intel_extension_for_pytorch as ipex
-from sp_aurora import sp_aurora_func, setup_mpi_distributed
+## Configuration
 
-# Setup distributed environment
-setup_info = setup_mpi_distributed()
-device = setup_info['device']  # automatically detects 'xpu' for Intel GPUs
-
-# Example usage
-batch_size, seq_len, num_heads, head_dim = 2, 1024, 32, 64
-q = torch.randn(batch_size, seq_len, num_heads, head_dim, device=device, dtype=torch.bfloat16)
-k = torch.randn(batch_size, seq_len, num_heads, head_dim, device=device, dtype=torch.bfloat16)
-v = torch.randn(batch_size, seq_len, num_heads, head_dim, device=device, dtype=torch.bfloat16)
-
-# Run ring flash attention
-output = sp_aurora_func(q, k, v, causal=True)
-```
-
-## Launching Distributed Training
+Everything is selected through environment variables; see the engine
+repository's README for the full table. The essentials:
 
 ```bash
-# Single node with 4 GPUs
-torchrun --nproc_per_node=4 your_script.py
-
-# Multi-node with MPI
-mpiexec -n 8 python your_script.py
-
-# Intel MPI with optimizations
-mpiexec -n 8 -genv CCL_BACKEND=native -genv CCL_ATL_TRANSPORT=ofi python your_script.py
+XDIT_USE_HIERARCHICAL_ALLTOALL=true    # TAPA
+XDIT_ENABLE_VFIRST_OVERLAP=true        # V-First
+XDIT_PHASE2_CACHE_ENABLED=true         # V-Major
+XDIT_PHASE2_CACHE_MAJOR=V
+XDIT_PHASE2_CACHE_RATIO=0.0-1.0        # or a fixed value such as 0.9
+XDIT_NUM_INFERENCE_STEPS=50            # required for the range form
 ```
 
-## API Reference
-
-### Core Functions
-- `sp_aurora_func`: Basic ring attention (Intel GPU optimized)
-- `sp_aurora_kvpacked_func`: Ring attention with key-value packed inputs
-- `sp_aurora_qkvpacked_func`: Ring attention with query-key-value packed inputs
-
-### SYCL Functions
-- `is_sycl_available()`: Check if SYCL acceleration is available
-- `get_sycl_device_info()`: Get Intel GPU device information
-- `auto_select_flash_attn_forward()`: Automatically select best implementation (SYCL/Python)
-
-## Performance
-
-Ring attention enables distributed training across multiple GPUs with efficient communication patterns.
-
-## Requirements
-
-- Intel Extension for PyTorch (`intel-extension-for-pytorch>=2.0.0`)
-- oneCCL bindings (`oneccl-bind-pt`)
-- Intel GPU with XPU support
-- PyTorch 2.0+
-
-### Additional Requirements for SYCL
-- Intel oneAPI Base Toolkit (includes DPC++ compiler)
-- Intel GPU drivers with Level Zero support
-
-## Testing
-
-```bash
-# Basic functionality test
-python test/test_intel_sp_aurora.py
-
-# Distributed test
-torchrun --nproc_per_node=4 test/test_sp_aurora_func.py
-
-# MPI test
-mpiexec -n 4 python test/test_mpi_sp_aurora.py
-
-# SYCL flash attention test
-python test/test_sycl_flash_attention.py
-```
-
-## Known Limitations
-
-- Dropout not supported (RNG state synchronization complexity)
-- Variable length sequences not yet supported
-- Requires collective operation before P2P communication with CCL backend
-- Some numerical differences from standard flash attention due to bf16 accumulation
-- SYCL implementation currently supports only float32 (fp16/bf16 planned)
-- SYCL backward pass uses PyTorch autograd (native SYCL backward planned)
-
-## Troubleshooting
-
-For Intel GPU specific issues:
-1. Ensure Intel GPU drivers and OneAPI are properly installed
-2. Set CCL environment variables for multi-GPU setups
-3. Use MPI launchers for better multi-node scaling
-4. Check XPU availability with `torch.xpu.is_available()`
-
-For more details, see the [documentation](https://github.com/binkma-v/sp-aurora).
-
-## Acknowledgements
-
-sp-aurora is derived from [ring-flash-attention](https://github.com/zhuzilin/ring-flash-attention)
-by Zilin Zhu, and additionally incorporates code from:
-
-- **DeepSpeed-Ulysses** sequence parallelism — © Microsoft Corporation and Jiarui Fang
-- **Intel-contributed** all-to-all communication kernels — © Intel Corporation
-
-We are grateful to the original authors for their work.
+`benchmark/` holds the standalone all-to-all comparisons.
 
 ## License
 
-sp-aurora is released under the [Apache License 2.0](LICENSE).
-
-Copyright 2026 UC Merced PASA Lab and Argonne National Laboratory;
-Bin Ma, Xingjian Ding, Tekin Bicer, Pengfei Su, and Dong Li
-
-This project is derived from and bundles third-party components originally
-licensed under the MIT License (ring-flash-attention by Zilin Zhu; DeepSpeed-Ulysses
-by Microsoft Corporation and Jiarui Fang; Intel-contributed communication kernels).
-Those components retain the copyright of their respective owners and their MIT
-notices are preserved in the [NOTICE](NOTICE) file.
+Apache 2.0 — see [`LICENSE`](LICENSE). This project derives from
+ring-flash-attention and bundles components originally under the MIT License;
+those notices are preserved in [`NOTICE`](NOTICE).
