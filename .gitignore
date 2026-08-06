@@ -195,3 +195,8 @@ csrc/
 
 # Agent docs
 AGENTS.md
+# Stray tool output and internal dev notes
+comprehensive_results.csv
+onednn_check_output.txt
+sp_aurora/difference_report.md
+benchmark/hierarchical_alltoall_results.md
