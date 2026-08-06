@@ -200,3 +200,9 @@ comprehensive_results.csv
 onednn_check_output.txt
 sp_aurora/difference_report.md
 benchmark/hierarchical_alltoall_results.md
+
+# Compiled SYCL artifacts: build them with sp_aurora/sycl/build.sh or
+# BUILD_SYCL=1 pip install -e .  (intel_flash_attn_sycl.py degrades gracefully
+# when they are absent).
+*.so
+time_plot.png
