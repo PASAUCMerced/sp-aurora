@@ -26,6 +26,7 @@ def detect_mpi_environment() -> bool:
         'PMI_RANK',                 # Intel MPI, Slurm
         'PMIX_RANK',                # PMIx-based launchers
         'MV2_COMM_WORLD_RANK',      # MVAPICH2
+        'PALS_RANKID',              # Cray PALS (Aurora)
         'MPI_RANK',                 # Generic MPI
     ]
     
@@ -52,6 +53,19 @@ def get_mpi_info() -> Dict[str, Any]:
         local_rank = int(os.environ.get('OMPI_COMM_WORLD_LOCAL_RANK', '0'))
         local_size = int(os.environ.get('OMPI_COMM_WORLD_LOCAL_SIZE', '1'))
     
+    # Cray PALS (Aurora)
+    elif 'PALS_RANKID' in os.environ:
+        rank = int(os.environ['PALS_RANKID'])
+        _pals_size = os.environ.get('PALS_SIZE', os.environ.get('PMI_SIZE', os.environ.get('WORLD_SIZE', '')))
+        if _pals_size:
+            world_size = int(_pals_size)
+        else:
+            # Do NOT use mpi4py — it conflicts with oneCCL's OFI+CXI on xccl stack.
+            # Pass WORLD_SIZE via mpirun -env instead.
+            world_size = 1
+        local_rank = int(os.environ.get('PALS_LOCAL_RANKID', '0'))
+        local_size = int(os.environ.get('PALS_LOCAL_SIZE', '1'))
+
     # Intel MPI / Slurm with PMI
     elif 'PMI_RANK' in os.environ:
         rank = int(os.environ['PMI_RANK'])
@@ -125,16 +139,9 @@ def setup_distributed_environment() -> Dict[str, Any]:
         master_port = os.environ.get('MASTER_PORT')
         
         if not master_addr:
-            if mpi_info['rank'] == 0:
-                # If we're rank 0, use our hostname
-                master_addr = socket.gethostname()
-                # Broadcast master_addr to other ranks would require MPI calls
-                # For simplicity, assume rank 0 hostname is accessible
-            else:
-                # This is a limitation - in pure MPI we'd need to communicate
-                # the master address. For now, assume it's set externally
-                master_addr = '127.0.0.1'  # localhost fallback
-            
+            # For multi-node, pass MASTER_ADDR via mpirun -env.
+            # Do NOT use mpi4py — it conflicts with oneCCL's OFI+CXI on xccl stack.
+            master_addr = socket.gethostname()
             os.environ['MASTER_ADDR'] = master_addr
         
         if not master_port:
@@ -189,12 +196,13 @@ def init_distributed_backend(backend: Optional[str] = None, timeout_seconds: int
     # Auto-detect backend if not specified
     if backend is None:
         if hasattr(torch, 'xpu') and torch.xpu.is_available():
-            # Intel GPU - try CCL first
-            try:
-                import oneccl_bindings_for_pytorch
+            # Intel GPU - use xccl (PyTorch 2.10+) or ccl
+            _bl = getattr(dist.Backend, 'backend_list', [])
+            if 'xccl' in _bl:
+                backend = 'xccl'
+            elif 'ccl' in _bl:
                 backend = 'ccl'
-                # Environment variables are now set in __init__.py for consistency
-            except ImportError:
+            else:
                 backend = 'gloo'  # Fallback for Intel GPU
         elif torch.cuda.is_available():
             backend = 'nccl'  # NVIDIA GPU
@@ -219,7 +227,7 @@ def init_distributed_backend(backend: Optional[str] = None, timeout_seconds: int
         
         # Try fallback backends
         fallback_backends = []
-        if backend == 'ccl':
+        if backend in ('ccl', 'xccl'):
             fallback_backends = ['gloo']
         elif backend == 'nccl':
             fallback_backends = ['gloo']

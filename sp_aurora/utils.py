@@ -11,13 +11,16 @@ from functools import cache
 import time
 import os
 
-# Import oneCCL bindings
-try:
-    import oneccl_bindings_for_pytorch
-    ONECCL_AVAILABLE = True
-except ImportError:
-    ONECCL_AVAILABLE = False
-    print("Warning: oneCCL bindings not available, falling back to default backend")
+# Check for CCL/XCCL backend availability (PyTorch 2.10+ has xccl built-in)
+import torch.distributed as _dist
+_backend_list = getattr(_dist.Backend, 'backend_list', [])
+ONECCL_AVAILABLE = "xccl" in _backend_list or "ccl" in _backend_list
+if not ONECCL_AVAILABLE:
+    try:
+        import oneccl_bindings_for_pytorch
+        ONECCL_AVAILABLE = True
+    except ImportError:
+        pass
 
 import intel_extension_for_pytorch as ipex
 
@@ -195,17 +198,20 @@ class IntelRingComm:
         self._init_oneccl_backend()
 
     def _init_oneccl_backend(self):
-        """Initialize oneCCL backend for Intel GPU communication"""
+        """Initialize xccl/ccl backend for Intel GPU communication"""
         if ONECCL_AVAILABLE and hasattr(torch, 'xpu') and torch.xpu.is_available():
+            # Detect available backend
+            _bl = getattr(dist.Backend, 'backend_list', [])
+            _backend = 'xccl' if 'xccl' in _bl else 'ccl'
             # Set XPU device for communication
             if not dist.is_initialized():
                 # Use MPI-compatible initialization
                 try:
                     from .mpi_utils import init_distributed_backend
-                    init_distributed_backend(backend='ccl')
+                    init_distributed_backend(backend=_backend)
                 except ImportError:
                     # Fallback to direct initialization
-                    dist.init_process_group(backend='ccl')
+                    dist.init_process_group(backend=_backend)
             self.device = 'xpu'
         else:
             # Fallback to default backend

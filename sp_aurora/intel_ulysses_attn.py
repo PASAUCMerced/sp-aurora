@@ -31,11 +31,16 @@ SKIP_ULYSSES_PROFILING = PROFILING_DISABLED or os.environ.get('SKIP_ULYSSES_PROF
 # Import the new class-based implementation
 from .ulysses.attn_layer import UlyssesAttention, AttnType
 
-try:
-    import oneccl_bindings_for_pytorch
-    ONECCL_AVAILABLE = True
-except ImportError:
-    ONECCL_AVAILABLE = False
+# Check for CCL/XCCL backend availability (PyTorch 2.10+ has xccl built-in)
+import torch.distributed as _dist
+_backend_list = getattr(_dist.Backend, 'backend_list', [])
+ONECCL_AVAILABLE = "xccl" in _backend_list or "ccl" in _backend_list
+if not ONECCL_AVAILABLE:
+    try:
+        import oneccl_bindings_for_pytorch
+        ONECCL_AVAILABLE = True
+    except ImportError:
+        pass
 
 
 class IntelSeqAllToAll4D(torch.autograd.Function):
@@ -169,7 +174,11 @@ def intel_all_to_all_4d(
         # Perform all-to-all
         output = torch.empty_like(input_t)
         dist.all_to_all_single(output, input_t, group=group)
-        
+
+        # CRITICAL: Synchronize XPU to ensure all_to_all completes before using results
+        if hasattr(torch, 'xpu') and input.device.type == 'xpu':
+            torch.xpu.synchronize()
+
         # Reshape back
         # (P, num_heads/P, seq_len/P, bs, head_dim) -> (num_heads, seq_len/P, bs, head_dim)
         output = output.reshape(num_heads, shard_seq_len, bs, head_dim)

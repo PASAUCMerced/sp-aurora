@@ -29,17 +29,18 @@ try:
     
     # CCL (oneCCL) environment variables
     os.environ.setdefault('CCL_PROCESS_LAUNCHER', 'pmix')
-    os.environ.setdefault('CCL_ATL_TRANSPORT', 'mpi')
-    os.environ.setdefault('CCL_KVS_MODE', 'mpi')
+    os.environ.setdefault('CCL_ATL_TRANSPORT', 'ofi')  # OFI transport — do NOT use MPI (xccl's MPI_Init_thread crashes)
+    os.environ.setdefault('CCL_KVS_MODE', 'pmi')
     os.environ.setdefault('CCL_LOG_LEVEL', 'info')
     os.environ.setdefault('CCL_ZE_ENABLE', '1')
-    os.environ.setdefault('CCL_KVS_USE_MPI_RANKS', '1')
-    os.environ.setdefault('CCL_ATL_SYNC_COLL', '1')
-    os.environ.setdefault('CCL_OP_SYNC', '1')
-    
+
     # Network fabric and IPC settings
-    os.environ.setdefault('FI_PROVIDER', 'cxi')
-    os.environ.setdefault('CCL_ZE_IPC_EXCHANGE', 'drmfd')
+    # Do NOT set FI_PROVIDER — let the system's value through (e.g. cxi for Slingshot hardware)
+    os.environ.setdefault('CCL_ZE_IPC_EXCHANGE', 'pidfd')  # pidfd for oneCCL 2025.3+; drmfd removed
+
+    # NOTE: I_MPI_OFI_LIBRARY must be set BEFORE the process starts (via mpirun -env),
+    # not in Python. Libfabric is loaded during process startup before Python main().
+    # To use CXI: mpirun -env I_MPI_OFI_LIBRARY "/opt/cray/libfabric/1.22.0/lib64/libfabric.so"
     
     # Intel Extension for PyTorch settings
     os.environ.setdefault('IPEX_XPU_ONEDNN_LAYOUT', '1')
@@ -81,6 +82,16 @@ from .comm.hierarchical_alltoall import (
     HierarchicalSeqAllToAll4D,
 )
 from .comm.async_alltoall import AsyncHierarchicalAllToAll
+
+# Import Q_MAJOR cache helpers and sparse communication
+from .comm.phase2_cache import (
+    get_phase2_cache_state,
+    reset_all_phase2_caches,
+)
+from .comm.hierarchical_alltoall import (
+    sparse_phase1_p2p,
+    sparse_phase2_and_merge,
+)
 
 # Defer print to avoid MPI initialization issues
 # print("Using Intel GPU backend for Ring Flash Attention and Ulysses Attention")

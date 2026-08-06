@@ -51,27 +51,39 @@ def select_flash_attn_impl(attn_type: AttnType):
         def sdpa_attn_fn(q, k, v, dropout_p=0.0, softmax_scale=None, causal=False,
                         window_size=(-1, -1), softcap=0.0, alibi_slopes=None,
                         deterministic=False, return_attn_probs=False):
-            """PyTorch scaled_dot_product_attention wrapper."""
+            """PyTorch scaled_dot_product_attention wrapper.
+
+            Handles [B, S, H, D] input format and transposes to SDPA's expected
+            [B, H, S, D] format.
+            """
             if softmax_scale is None:
                 softmax_scale = q.shape[-1] ** -0.5
-            
+
+            # Input is [B, S, H, D], SDPA expects [B, H, S, D]
+            q_t = q.transpose(1, 2)
+            k_t = k.transpose(1, 2)
+            v_t = v.transpose(1, 2)
+
             # Apply scaling to query
-            q_scaled = q * softmax_scale
-            
+            q_scaled = q_t * softmax_scale
+
             # Use PyTorch's optimized SDPA
             out = F.scaled_dot_product_attention(
-                q_scaled, k, v,
+                q_scaled, k_t, v_t,
                 attn_mask=None,
                 dropout_p=dropout_p if not deterministic else 0.0,
                 is_causal=causal,
                 scale=1.0  # Already scaled q
             )
-            
+
+            # Transpose output back: [B, H, S, D] -> [B, S, H, D]
+            out = out.transpose(1, 2)
+
             if return_attn_probs:
                 # SDPA doesn't return attention probs, return None as placeholder
                 return out, None
             return out
-        
+
         return sdpa_attn_fn
     
     elif attn_type == AttnType.INTEL_SYCL:
@@ -109,29 +121,43 @@ def select_flash_attn_impl(attn_type: AttnType):
     def pytorch_attn_fn(q, k, v, dropout_p=0.0, softmax_scale=None, causal=False,
                        window_size=(-1, -1), softcap=0.0, alibi_slopes=None,
                        deterministic=False, return_attn_probs=False):
+        """PyTorch SDPA wrapper that handles [B, S, H, D] input format.
+
+        F.scaled_dot_product_attention expects [B, H, S, D] format, so we need to
+        transpose the input and output tensors.
+        """
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** -0.5
-            
+
+        # Input is [B, S, H, D], SDPA expects [B, H, S, D]
+        # Transpose: (0, 1, 2, 3) -> (0, 2, 1, 3)
+        q_t = q.transpose(1, 2)
+        k_t = k.transpose(1, 2)
+        v_t = v.transpose(1, 2)
+
         out = F.scaled_dot_product_attention(
-            q, k, v,
+            q_t, k_t, v_t,
             attn_mask=None,
             dropout_p=dropout_p,
             is_causal=causal,
             scale=softmax_scale
         )
-        
+
+        # Transpose output back: [B, H, S, D] -> [B, S, H, D]
+        out = out.transpose(1, 2)
+
         if return_attn_probs:
-            # Calculate LSE for compatibility
-            batch_size, seq_len, num_heads, head_dim = q.shape
-            scores = torch.matmul(q, k.transpose(-2, -1)) * softmax_scale
+            # Calculate LSE for compatibility (use transposed tensors)
+            batch_size, num_heads, seq_len, head_dim = q_t.shape
+            scores = torch.matmul(q_t, k_t.transpose(-2, -1)) * softmax_scale
             if causal:
                 causal_mask = torch.triu(torch.ones(seq_len, seq_len, device=scores.device), diagonal=1).bool()
                 scores.masked_fill_(causal_mask, float('-inf'))
             lse = torch.logsumexp(scores, dim=-1, keepdim=True)
             return out, lse
-            
+
         return out
-    
+
     return pytorch_attn_fn
 
 
@@ -351,7 +377,7 @@ class HierarchicalUlyssesAttention(UlyssesAttention):
             setup_hierarchical_process_groups(
                 tiles_per_gpu=tiles_per_gpu,
                 process_group=sequence_process_group,
-                backend='ccl'
+                
             )
             self.tile_groups = get_tile_groups()
             self.cross_gpu_groups = get_cross_gpu_groups()

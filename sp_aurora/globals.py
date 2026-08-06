@@ -57,82 +57,95 @@ def set_seq_parallel_pg(
     sp_ring_degree: int, 
     rank: int,
     world_size: int,
-    backend: str = "ccl"
+    backend: str = None
 ) -> None:
     """Initialize sequence parallel process groups.
-    
+
     This function is compatible with yunchang's set_seq_parallel_pg API.
     Creates separate process groups for Ulysses and Ring parallelism patterns.
-    
+
     Args:
         sp_ulysses_degree: Degree of Ulysses (sequence) parallelism
-        sp_ring_degree: Degree of Ring parallelism  
+        sp_ring_degree: Degree of Ring parallelism
         rank: Current process rank
         world_size: Total number of processes
-        backend: Communication backend (default: "ccl" for Intel GPUs)
-        
+        backend: Communication backend (auto-detected if None)
+
     Raises:
         ValueError: If degrees don't match world size or already initialized
     """
     global PROCESS_GROUP
-    
+
     if PROCESS_GROUP.initialized:
         raise ValueError("Process groups already initialized")
-        
+
     if sp_ulysses_degree * sp_ring_degree != world_size:
         raise ValueError(
             f"Ulysses degree ({sp_ulysses_degree}) * Ring degree ({sp_ring_degree}) "
             f"must equal world size ({world_size})"
         )
-    
+
+    # Auto-detect backend
+    if backend is None:
+        if hasattr(torch, 'xpu') and torch.xpu.is_available():
+            _bl = getattr(dist.Backend, 'backend_list', [])
+            backend = 'xccl' if 'xccl' in _bl else 'ccl'
+        elif torch.cuda.is_available():
+            backend = 'nccl'
+        else:
+            backend = 'gloo'
+
     # Store configuration
     PROCESS_GROUP._ulysses_degree = sp_ulysses_degree
     PROCESS_GROUP._ring_degree = sp_ring_degree
     PROCESS_GROUP._rank = rank
     PROCESS_GROUP._world_size = world_size
-    
+
     # Intel GPU optimizations
-    if backend == "ccl":
+    if backend in ("ccl", "xccl"):
         # Set Intel-specific environment variables for optimal performance
         os.environ.setdefault('CCL_PROCESS_LAUNCHER', 'pmix')
-        os.environ.setdefault('CCL_ATL_TRANSPORT', 'mpi')
-        os.environ.setdefault('CCL_ZE_IPC_EXCHANGE', 'drmfd')
+        os.environ.setdefault('CCL_ATL_TRANSPORT', 'ofi')  # OFI, not MPI — avoids MPI_Init_thread conflicts
+        os.environ.setdefault('CCL_ZE_IPC_EXCHANGE', 'pidfd')  # pidfd for oneCCL 2025.3+; drmfd removed
         os.environ.setdefault('CCL_WORKER_COUNT', str(min(4, sp_ring_degree)))
-        
+
     # Initialize distributed if not already done
     if not dist.is_initialized():
         dist.init_process_group(backend=backend)
     
-    # Create Ulysses process groups (column-wise grouping)
+    # Create Ulysses process groups (BLOCK layout: contiguous ranks per group)
+    # Block layout ensures tile pairs (same physical GPU) are in the same group,
+    # which is required for hierarchical all-to-all Phase 1 (intra-GPU P2P).
+    # With cyclic layout, tile pairs end up in different groups when ring_degree > 1.
     if sp_ulysses_degree > 1:
         ulysses_groups = []
         for ring_idx in range(sp_ring_degree):
             ulysses_ranks = [
-                ring_idx + i * sp_ring_degree
+                ring_idx * sp_ulysses_degree + i
                 for i in range(sp_ulysses_degree)
             ]
             ulysses_groups.append(dist.new_group(ulysses_ranks, backend=backend))
 
         # Find current process's Ulysses group
-        ring_idx = rank % sp_ring_degree
+        ring_idx = rank // sp_ulysses_degree
         PROCESS_GROUP.ULYSSES_PG = ulysses_groups[ring_idx]
     else:
         # Single process Ulysses group - skip creation to avoid CCL deadlock
         # Single-member groups are semantically no-ops
         PROCESS_GROUP.ULYSSES_PG = None
-    
-    # Create Ring process groups (row-wise grouping)
+
+    # Create Ring process groups (strided layout matching block Ulysses)
     if sp_ring_degree > 1:
         ring_groups = []
         for ulysses_idx in range(sp_ulysses_degree):
             ring_ranks = [
-                ulysses_idx * sp_ring_degree + i
+                ulysses_idx + i * sp_ulysses_degree
                 for i in range(sp_ring_degree)
             ]
             ring_groups.append(dist.new_group(ring_ranks, backend=backend))
 
         # Find current process's Ring group
-        ulysses_idx = rank // sp_ring_degree
+        ulysses_idx = rank % sp_ulysses_degree
         PROCESS_GROUP.RING_PG = ring_groups[ulysses_idx]
     else:
         # Single process Ring group - skip creation to avoid CCL deadlock
@@ -186,7 +199,7 @@ def destroy_seq_parallel_pg() -> None:
 def setup_hierarchical_process_groups(
     tiles_per_gpu: int = 2,
     process_group: Optional[dist.ProcessGroup] = None,
-    backend: str = "ccl"
+    backend: str = None
 ) -> None:
     """Setup hierarchical process groups for Aurora GPU topology.
 
@@ -194,114 +207,124 @@ def setup_hierarchical_process_groups(
     1. TILE_GROUPS: Intra-GPU groups connecting tiles on the same physical GPU
     2. CROSS_GPU_GROUPS: Inter-GPU groups connecting same-positioned tiles across GPUs
 
-    This enables hierarchical communication patterns that exploit fast intra-GPU links
-    and parallelize inter-GPU communication.
+    For multi-node with ring_degree > 1, groups are created for ALL Ulysses groups
+    (dist.new_group is collective: all ranks must participate). Each rank stores
+    only its own Ulysses group's tile_groups and cross_gpu_groups.
+
+    Requires block Ulysses layout (contiguous ranks per group) so that tile pairs
+    on the same physical GPU are in the same Ulysses group.
 
     Args:
         tiles_per_gpu: Number of tiles per GPU (default: 2 for Aurora)
-        process_group: Parent process group to use (default: ULYSSES_PG)
-        backend: Communication backend (default: "ccl")
-
-    Example:
-        For 12 ranks (6 GPUs × 2 tiles):
-        - TILE_GROUPS: [(0,1), (2,3), (4,5), (6,7), (8,9), (10,11)]
-        - CROSS_GPU_GROUPS: [(0,2,4,6,8,10), (1,3,5,7,9,11)]
+        process_group: Parent process group (Ulysses PG). Used to determine group size.
+        backend: Communication backend (auto-detected if None)
     """
     global PROCESS_GROUP
 
     if PROCESS_GROUP.hierarchical_initialized:
-        # Already initialized, skip
         return
 
     if not dist.is_initialized():
         raise RuntimeError("Distributed backend must be initialized first")
 
-    # Use provided process group or ULYSSES_PG or default world
-    if process_group is None:
-        if PROCESS_GROUP.ULYSSES_PG is not None:
-            process_group = PROCESS_GROUP.ULYSSES_PG
-            world_size = dist.get_world_size(process_group)
-            rank = dist.get_rank(process_group)
-        else:
-            world_size = dist.get_world_size()
-            rank = dist.get_rank()
+    global_rank = dist.get_rank()
+    global_world_size = dist.get_world_size()
+
+    # Determine Ulysses group size
+    if process_group is not None:
+        ulysses_size = dist.get_world_size(process_group)
+        local_rank = dist.get_rank(process_group)
+    elif PROCESS_GROUP.ULYSSES_PG is not None:
+        process_group = PROCESS_GROUP.ULYSSES_PG
+        ulysses_size = dist.get_world_size(process_group)
+        local_rank = dist.get_rank(process_group)
     else:
-        world_size = dist.get_world_size(process_group)
-        rank = dist.get_rank(process_group)
+        ulysses_size = global_world_size
+        local_rank = global_rank
 
     # Validate topology
-    if world_size % tiles_per_gpu != 0:
-        # Not an Aurora topology, skip hierarchical setup
+    if ulysses_size % tiles_per_gpu != 0:
         return
 
-    num_gpus = world_size // tiles_per_gpu
+    num_gpus = ulysses_size // tiles_per_gpu
+    num_ring_groups = global_world_size // ulysses_size
     PROCESS_GROUP._tiles_per_gpu = tiles_per_gpu
 
-    # Create tile groups (intra-GPU pairs)
-    tile_groups = []
-    for gpu_idx in range(num_gpus):
-        tile_ranks = [gpu_idx * tiles_per_gpu + t for t in range(tiles_per_gpu)]
-        tg = dist.new_group(ranks=tile_ranks, backend=backend)
-        tile_groups.append(tg)
+    # With block Ulysses layout, ring group r has global ranks:
+    #   [r * ulysses_size, r * ulysses_size + 1, ..., (r+1) * ulysses_size - 1]
+    # This ensures tile pairs (consecutive global ranks) are in the same group.
+    my_ring_idx = global_rank // ulysses_size
 
-    PROCESS_GROUP.TILE_GROUPS = tile_groups
+    my_tile_groups = None
+    my_cross_gpu_groups = None
 
-    # Create cross-GPU groups (same tile position across GPUs)
-    cross_gpu_groups = []
-    for tile_idx in range(tiles_per_gpu):
-        cross_ranks = [gpu_idx * tiles_per_gpu + tile_idx for gpu_idx in range(num_gpus)]
-        cg = dist.new_group(ranks=cross_ranks, backend=backend)
-        cross_gpu_groups.append(cg)
+    # Create groups for ALL Ulysses groups (dist.new_group is collective)
+    for ring_idx in range(num_ring_groups):
+        base = ring_idx * ulysses_size
 
-    PROCESS_GROUP.CROSS_GPU_GROUPS = cross_gpu_groups
+        # Tile groups: pairs of consecutive global ranks on same physical GPU
+        this_tile_groups = []
+        for gpu_idx in range(num_gpus):
+            tile_ranks = [base + gpu_idx * tiles_per_gpu + t
+                          for t in range(tiles_per_gpu)]
+            tg = dist.new_group(ranks=tile_ranks, backend=backend)
+            this_tile_groups.append(tg)
+
+        # Cross-GPU groups: same tile position across GPUs within this Ulysses group
+        this_cross_gpu_groups = []
+        for tile_idx in range(tiles_per_gpu):
+            cross_ranks = [base + gpu_idx * tiles_per_gpu + tile_idx
+                           for gpu_idx in range(num_gpus)]
+            cg = dist.new_group(ranks=cross_ranks, backend=backend)
+            this_cross_gpu_groups.append(cg)
+
+        # Store this rank's own groups
+        if ring_idx == my_ring_idx:
+            my_tile_groups = this_tile_groups
+            my_cross_gpu_groups = this_cross_gpu_groups
+
+    PROCESS_GROUP.TILE_GROUPS = my_tile_groups
+    PROCESS_GROUP.CROSS_GPU_GROUPS = my_cross_gpu_groups
     PROCESS_GROUP.hierarchical_initialized = True
 
-    # Warmup all process groups to avoid oneCCL "first call P2P not supported" error
-    # This allows async isend/irecv to work immediately on first use
-    if rank == 0:
+    # --- Warmup ---
+    gpu_id = local_rank // tiles_per_gpu
+    tile_id = local_rank % tiles_per_gpu
+
+    if global_rank == 0:
+        print(f"[Hierarchical Setup] ring_groups={num_ring_groups}, "
+              f"gpus_per_group={num_gpus}, tiles_per_gpu={tiles_per_gpu}")
         print("[Hierarchical Setup] Warming up process groups for async P2P...")
 
-    # Calculate which groups this rank belongs to
-    gpu_id = rank // tiles_per_gpu
-    tile_id = rank % tiles_per_gpu
-
-    # Create dummy tensor for warmup (minimal memory footprint)
     dummy = torch.zeros(1, dtype=torch.float32)
     if hasattr(torch, 'xpu') and torch.xpu.is_available():
         dummy = dummy.to('xpu')
 
-    # Warmup parent process group (used for intra-GPU P2P communication)
+    # Warmup parent Ulysses group
     if process_group is not None:
         dist.all_reduce(dummy, group=process_group, op=dist.ReduceOp.SUM)
 
-    # Warmup ONLY the tile group this rank belongs to (intra-GPU)
-    # Each rank belongs to exactly one tile group
-    dist.all_reduce(dummy, group=tile_groups[gpu_id], op=dist.ReduceOp.SUM)
+    # Warmup tile group this rank belongs to
+    dist.all_reduce(dummy, group=my_tile_groups[gpu_id], op=dist.ReduceOp.SUM)
 
-    # Warmup ONLY the cross-GPU group this rank belongs to
-    # Each rank belongs to exactly one cross-GPU group
-    dist.all_reduce(dummy, group=cross_gpu_groups[tile_id], op=dist.ReduceOp.SUM)
+    # Warmup cross-GPU group this rank belongs to
+    dist.all_reduce(dummy, group=my_cross_gpu_groups[tile_id], op=dist.ReduceOp.SUM)
 
-    # CRITICAL: Warmup all_to_all_single on cross-GPU groups
-    # This triggers CCL all-to-all communicator initialization (~10s on first call)
-    # Without this, first actual all-to-all in Phase 2 would be extremely slow
-    if rank == 0:
-        print("[Hierarchical Setup] Warming up all-to-all on cross-GPU groups (this may take ~10s on first run)...")
+    # Warmup all_to_all_single on cross-GPU group (triggers CCL init, ~10s first call)
+    if global_rank == 0:
+        print("[Hierarchical Setup] Warming up all-to-all on cross-GPU groups...")
 
-    # Create dummy for all-to-all with correct size (num_gpus, not world_size!)
-    # cross_gpu_groups have num_gpus members each, not world_size
     cg_size = num_gpus
     a2a_dummy = torch.zeros(cg_size, dtype=torch.float32)
     if hasattr(torch, 'xpu') and torch.xpu.is_available():
         a2a_dummy = a2a_dummy.to('xpu')
 
-    # Only warmup the cross-GPU group this rank belongs to
     send_buf = a2a_dummy.clone()
     recv_buf = torch.zeros_like(send_buf)
     try:
-        dist.all_to_all_single(recv_buf, send_buf, group=cross_gpu_groups[tile_id])
+        dist.all_to_all_single(recv_buf, send_buf, group=my_cross_gpu_groups[tile_id])
     except Exception as e:
-        if rank == 0:
+        if global_rank == 0:
             print(f"[Hierarchical Setup] Warning: all_to_all warmup failed: {e}")
 
     if hasattr(torch, 'xpu') and torch.xpu.is_available():
@@ -320,7 +343,7 @@ def setup_hierarchical_process_groups(
     #   _get_p2p_executor().submit(_bg_p2p).result()  # This deadlocked!
     # ========================================================================
 
-    if rank == 0:
+    if global_rank == 0:
         print("[Hierarchical Setup] Process group warmup complete - all-to-all ready")
 
     # Synchronize

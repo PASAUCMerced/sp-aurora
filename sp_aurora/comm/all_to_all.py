@@ -25,6 +25,10 @@ except ImportError:
     def get_global_profiler():
         return None
 
+# Debug counter for flat all-to-all calls
+_FLAT_ALLTOALL_CALL_COUNT = 0
+_FLAT_ALLTOALL_TRACEBACK_PRINTED = False
+
 
 def all_to_all_4D(
     input: torch.Tensor, scatter_idx: int = 2, gather_idx: int = 1, group=None, use_sync: bool = False
@@ -55,9 +59,6 @@ def all_to_all_4D(
         tiles_per_gpu = 2
         if world_size % tiles_per_gpu == 0 and scatter_idx == 2 and gather_idx == 1:
             # Forward path - use hierarchical
-            if rank == 0:
-                print(f"\n[SP_AURORA] Dispatching to HIERARCHICAL all-to-all", flush=True)
-
             try:
                 from .hierarchical_alltoall import hierarchical_ulysses_alltoall_4D
                 from sp_aurora.globals import (
@@ -69,15 +70,10 @@ def all_to_all_4D(
 
                 # Setup hierarchical process groups if not already done
                 if not is_hierarchical_initialized():
-                    if rank == 0:
-                        print(f"[SP_AURORA] Setting up hierarchical process groups (tiles_per_gpu={tiles_per_gpu})", flush=True)
                     setup_hierarchical_process_groups(
                         tiles_per_gpu=tiles_per_gpu,
                         process_group=group,
-                        backend='ccl'
                     )
-                    if rank == 0:
-                        print(f"[SP_AURORA] Process groups setup SUCCESS", flush=True)
 
                 tile_groups = get_tile_groups()
                 cross_gpu_groups = get_cross_gpu_groups()
@@ -88,16 +84,16 @@ def all_to_all_4D(
                     tile_groups=tile_groups, cross_gpu_groups=cross_gpu_groups
                 )
             except Exception as e:
+                # Log exception and fall through to flat implementation
+                import traceback
                 if rank == 0:
-                    print(f"[SP_AURORA] Hierarchical dispatch FAILED: {e}, using flat", flush=True)
-                # Fall through to flat implementation
+                    print(f"[HIERARCHICAL EXCEPTION] Falling back to flat due to: {e}", flush=True)
+                    traceback.print_exc()
+                pass
 
     # FLAT MODE (default or fallback)
-    if dist.is_initialized():
-        rank = dist.get_rank()
-        if rank == 0:
-            print(f"\n[SP_AURORA FLAT] all_to_all_4D using flat mode", flush=True)
-            print(f"[SP_AURORA FLAT] Input shape: {input.shape}, scatter_idx={scatter_idx}, gather_idx={gather_idx}", flush=True)
+    global _FLAT_ALLTOALL_CALL_COUNT, _FLAT_ALLTOALL_TRACEBACK_PRINTED
+    _FLAT_ALLTOALL_CALL_COUNT += 1
 
     assert input.dim() == 4, f"input must be 4D tensor, got {input.dim()} and shape {input.shape}"
 
@@ -108,8 +104,6 @@ def all_to_all_4D(
     # Handle None group (single-member group that was skipped to avoid CCL deadlock)
     if group is None:
         # Single-member groups are no-ops - return input unchanged
-        if dist.is_initialized() and dist.get_rank() == 0:
-            print(f"[SP_AURORA] all_to_all_4D: group is None, returning input unchanged")
         return input
 
     seq_world_size = dist.get_world_size(group)
@@ -187,24 +181,10 @@ def all_to_all_4D(
             # For CCL backend on Intel GPU, use dist.all_to_all with tensor lists instead of all_to_all_single
             # all_to_all_single uses P2P operations that aren't initialized, but all_to_all uses collectives
             if hasattr(torch, 'xpu') and input.device.type == 'xpu':
-                rank = dist.get_rank()
-                if rank == 0:
-                    print(f"[SP_AURORA] Using dist.all_to_all with tensor lists (avoiding P2P)", flush=True)
-
-                # Split input into list of tensors (one per rank)
+                # Use dist.all_to_all with tensor lists (collective operations instead of P2P)
                 input_list = list(torch.chunk(input_t, seq_world_size, dim=0))
                 output_list = [torch.empty_like(input_list[0]) for _ in range(seq_world_size)]
-
-                if rank == 0:
-                    print(f"[SP_AURORA] About to call dist.all_to_all", flush=True)
-
-                # Use all_to_all which uses collective operations instead of P2P
                 dist.all_to_all(output_list, input_list, group=group)
-
-                if rank == 0:
-                    print(f"[SP_AURORA] dist.all_to_all completed", flush=True)
-
-                # Stack output back into single tensor
                 output = torch.cat(output_list, dim=0)
             else:
                 dist.all_to_all_single(output, input_t, group=group)
@@ -354,18 +334,27 @@ def all_to_all_4D(
                 # Record input/output shapes for profiling
                 a2a_input_shape = input_t.shape
                 a2a_output_shape = output.shape
-                
+
                 # Time the all-to-all operation
                 start_time = time.time()
-            
-            dist.all_to_all_single(output, input_t, group=group)
-            
+
+            # For CCL backend on Intel GPU, use dist.all_to_all with tensor lists
+            # all_to_all_single uses P2P operations that may not work correctly
+            if hasattr(torch, 'xpu') and input.device.type == 'xpu':
+                # Use dist.all_to_all with tensor lists (collective operations instead of P2P)
+                input_list = list(torch.chunk(input_t, seq_world_size, dim=0))
+                output_list = [torch.empty_like(input_list[0]) for _ in range(seq_world_size)]
+                dist.all_to_all(output_list, input_list, group=group)
+                output = torch.cat(output_list, dim=0)
+            else:
+                dist.all_to_all_single(output, input_t, group=group)
+
             # Intel GPU: Always sync after all-to-all to ensure completion
             if hasattr(torch, 'xpu') and input.device.type == 'xpu':
                 torch.xpu.synchronize()
             elif use_sync and input.device.type == 'cuda':
                 torch.cuda.synchronize()
-            
+
             # Record profiling data
             if profiler and profiler._active:
                 end_time = time.time()
@@ -498,18 +487,26 @@ def all_to_all_5D(
                 # Record input/output shapes for profiling
                 a2a_input_shape = input_t.shape
                 a2a_output_shape = output.shape
-                
+
                 # Time the all-to-all operation
                 start_time = time.time()
-            
-            dist.all_to_all_single(output, input_t, group=group)
-            
+
+            # For CCL backend on Intel GPU, use dist.all_to_all with tensor lists
+            if hasattr(torch, 'xpu') and input.device.type == 'xpu':
+                # Split input into list of tensors (one per rank)
+                input_list = list(torch.chunk(input_t, seq_world_size, dim=0))
+                output_list = [torch.empty_like(input_list[0]) for _ in range(seq_world_size)]
+                dist.all_to_all(output_list, input_list, group=group)
+                output = torch.cat(output_list, dim=0)
+            else:
+                dist.all_to_all_single(output, input_t, group=group)
+
             # Intel GPU: Always sync after all-to-all to ensure completion
             if hasattr(torch, 'xpu') and input.device.type == 'xpu':
                 torch.xpu.synchronize()
             elif use_sync and input.device.type == 'cuda':
                 torch.cuda.synchronize()
-            
+
             # Record profiling data
             if profiler and profiler._active:
                 end_time = time.time()
@@ -524,7 +521,7 @@ def all_to_all_5D(
                 )
         else:
             output = input_t
-        
+
         # Reshape back
         output = output.reshape(seqlen, 3, bs, shard_hc, hs)
         # (seq_len, 3, bs, hc/P, hs) -> (bs, seq_len, 3, hc/P, hs)
@@ -557,18 +554,26 @@ def all_to_all_5D(
                 # Record input/output shapes for profiling
                 a2a_input_shape = input_t.shape
                 a2a_output_shape = output.shape
-                
+
                 # Time the all-to-all operation
                 start_time = time.time()
-            
-            dist.all_to_all_single(output, input_t, group=group)
-            
+
+            # For CCL backend on Intel GPU, use dist.all_to_all with tensor lists
+            if hasattr(torch, 'xpu') and input.device.type == 'xpu':
+                # Split input into list of tensors (one per rank)
+                input_list = list(torch.chunk(input_t, seq_world_size, dim=0))
+                output_list = [torch.empty_like(input_list[0]) for _ in range(seq_world_size)]
+                dist.all_to_all(output_list, input_list, group=group)
+                output = torch.cat(output_list, dim=0)
+            else:
+                dist.all_to_all_single(output, input_t, group=group)
+
             # Intel GPU: Always sync after all-to-all to ensure completion
             if hasattr(torch, 'xpu') and input.device.type == 'xpu':
                 torch.xpu.synchronize()
             elif use_sync and input.device.type == 'cuda':
                 torch.cuda.synchronize()
-            
+
             # Record profiling data
             if profiler and profiler._active:
                 end_time = time.time()
@@ -583,12 +588,12 @@ def all_to_all_5D(
                 )
         else:
             output = input_t
-        
+
         # Reshape back
         output = output.reshape(hc, shard_seqlen, 3, bs, hs)
         # (hc, seq_len/N, 3, bs, hs) -> (bs, seq_len/N, 3, hc, hs)
         output = output.transpose(0, 3).contiguous()
-        
+
         return output.reshape(bs, shard_seqlen, 3, hc, hs).contiguous()
     else:
         raise RuntimeError("scatter_idx must be 1 or 3 and gather_idx must be 1 or 3")

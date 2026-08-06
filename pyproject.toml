@@ -23,7 +23,7 @@ classifiers = [
 ]
 dependencies = [
     "intel-extension-for-pytorch>=2.0.0",
-    "oneccl-bind-pt",
+    # oneccl-bind-pt is no longer needed: PyTorch 2.10+ includes xccl backend natively
 ]
 dynamic = ["optional-dependencies"]
 
