@@ -4,10 +4,17 @@ Artifact for **"CoCoDiff: Optimizing Collective Communications for Distributed
 Diffusion Transformer Inference Under Ulysses Sequence Parallelism"**
 (Bin Ma, Xingjian Ding, Tekin Bicer, Pengfei Su, Dong Li).
 
+The artifact is split across two repositories, and **both are required**:
+
+| | Repository | Contents |
+| --- | --- | --- |
+| Library | [`binkma-v/sp-aurora`](https://github.com/binkma-v/sp-aurora) (this one) | TAPA, V-First and V-Major themselves |
+| Engine | [`binkma-v/xDit-intel`](https://github.com/binkma-v/xDit-intel) | the `xfuser` inference engine, model drivers, jobs |
+
 This repository is `sp_aurora`, the sequence-parallel communication library for
-Intel GPUs. It implements the paper's three mechanisms; the companion
-repository **xDit-intel** is the inference engine that drives the DiT models and
-imports this package at run time. Both are required.
+Intel GPUs. The engine imports it at run time; if the import fails, the engine
+silently falls back to a flat all-to-all and every configuration measures the
+same latency, so verify it before collecting data.
 
 `sp_aurora` began as a fork of
 [ring-flash-attention](https://github.com/zhuzilin/ring-flash-attention); its
@@ -32,6 +39,9 @@ Requires Aurora (or another Intel Data Center GPU Max system) with the oneAPI
 and frameworks modules.
 
 ```bash
+git clone https://github.com/binkma-v/sp-aurora.git sp_aurora
+cd sp_aurora
+
 module use /soft/modulefiles/
 module load frameworks/2025.3.1
 module load oneapi/release/2025.3.1
